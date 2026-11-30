@@ -7,6 +7,9 @@ This is the meta data related part branched out from icafe repository.
 > maintained by [akitogo](https://www.akitogo.com), keeps the library building on current Java,
 > fixes bugs found in production, and publishes releases to Maven Central. All credit for the
 > design and the bulk of the code goes to the original author. See [Credits](#credits).
+>
+> Background and usage examples:
+> [Reading and writing image metadata with Java or ColdFusion](https://www.akitogo.com/blog/reading-and-writing-image-metadata-with-java-or-coldfusion)
 
 Requirements
 ----------------------------------------
