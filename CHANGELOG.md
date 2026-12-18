@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.1 - 2026-12-18
+
+### Fixed
+- **TIFF: embedded blocks stored in a non-byte field type.** IPTC-NAA (tag 33723) written as LONG
+  (Photoshop and others do this), and XMP (tag 700) written as ASCII, made
+  `Metadata.removeMetadata`, `insertIPTC`, `insertIRB`, `extractICCProfile`, `extractThumbnail`
+  and, for ASCII XMP, `readMetadata` fail with a bare `ClassCastException` (`[I` or `String`
+  cannot be cast to `[B`). Every byte-block field (XMP, IPTC-NAA, Photoshop IRB, ICC profile,
+  ImageSourceData) is now read through one helper that turns LONG, SHORT and ASCII values back
+  into the original bytes in the byte order of the file. Reading IPTC stored as LONG already
+  worked and is unchanged.
+
 ## 1.4.0 - 2026-11-09
 
 The runtime-neutral editing layer the BoxLang (bx-image) and Lucee (extension-image) metadata

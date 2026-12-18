@@ -35,6 +35,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -128,7 +129,33 @@ public class TIFFMeta {
 	
 	// Obtain a logger instance
 	private static final Logger LOGGER = LoggerFactory.getLogger(TIFFMeta.class);
-	
+
+	/**
+	 * Returns the raw bytes of a TIFF field that carries an embedded block (XMP, IPTC-NAA,
+	 * Photoshop IRB, ICC profile, ImageSourceData).
+	 * <p>
+	 * The specifications declare these fields as BYTE or UNDEFINED, but writers in the wild also
+	 * use LONG (Photoshop and others for IPTC-NAA), SHORT, or ASCII (XMP). Those come back from
+	 * {@link TiffField#getData()} as {@code int[]}, {@code short[]} or {@code String}; they are
+	 * turned back into the original byte stream in the byte order of the file instead of failing
+	 * with a {@link ClassCastException}.
+	 *
+	 * @param field the TIFF field
+	 * @param rin the stream the field was read from, for its byte order
+	 * @return the field value as raw bytes
+	 */
+	static byte[] fieldBytes(TiffField<?> field, RandomAccessInputStream rin) {
+		Object data = field.getData();
+		boolean bigEndian = (rin.getEndian() == IOUtils.BIG_ENDIAN);
+		if(data instanceof byte[]) return (byte[])data;
+		if(data instanceof int[]) return ArrayUtils.toByteArray((int[])data, bigEndian);
+		if(data instanceof short[]) return ArrayUtils.toByteArray((short[])data, bigEndian);
+		// ASCII fields are decoded as UTF-8 when read (see readIFD), so this round-trips
+		if(data instanceof String) return ((String)data).getBytes(StandardCharsets.UTF_8);
+		throw new IllegalArgumentException("TIFF tag 0x" + Integer.toHexString(field.getTag() & 0xffff)
+				+ " of type " + field.getType() + " does not hold a byte block");
+	}
+
 	private static int copyHeader(RandomAccessInputStream rin, RandomAccessOutputStream rout) throws IOException {		
 		rin.seek(STREAM_HEAD);
 		// First 2 bytes determine the byte order of the file, "MM" or "II"
@@ -501,7 +528,7 @@ public class TIFFMeta {
 		IFD workingPage = ifds.get(pageNumber);
 		TiffField<?> f_iccProfile = workingPage.getField(TiffTag.ICC_PROFILE);
 		if(f_iccProfile != null) {
-			return (byte[])f_iccProfile.getData();
+			return fieldBytes(f_iccProfile, rin);
 		}
 		
 		return null;
@@ -524,7 +551,7 @@ public class TIFFMeta {
 		IFD workingPage = ifds.get(pageNumber);
 		TiffField<?> f_photoshop = workingPage.getField(TiffTag.PHOTOSHOP);
 		if(f_photoshop != null) {
-			byte[] data = (byte[])f_photoshop.getData();
+			byte[] data = fieldBytes(f_photoshop, rin);
 			IRB irb = new IRB(data);
 			if(irb.containsThumbnail()) {
 				IRBThumbnail thumbnail = irb.getThumbnail();
@@ -861,18 +888,14 @@ public class TIFFMeta {
 		TiffField<?> f_iptc = workingPage.removeField(TiffTag.IPTC);		
 		TiffField<?> f_photoshop = workingPage.getField(TiffTag.PHOTOSHOP);
 		if(f_photoshop != null) { // Read 8BIMs
-			IRB irb = new IRB((byte[])f_photoshop.getData());
+			IRB irb = new IRB(fieldBytes(f_photoshop, rin));
 			// Shallow copy the map.
 			Map<Short, _8BIM> bims = new HashMap<Short, _8BIM>(irb.get8BIM());
 			_8BIM photoshop_iptc = bims.remove(ImageResourceID.IPTC_NAA.getValue());
 			if(photoshop_iptc != null) { // If we have IPTC
 				if(update) { // If we need to keep the old data, copy it
 					if(f_iptc != null) {// We are going to synchronize the two IPTC data
-						byte[] data = null;
-						if(f_iptc.getType() == FieldType.LONG)
-							data = ArrayUtils.toByteArray(f_iptc.getDataAsLong(), rin.getEndian() == IOUtils.BIG_ENDIAN);
-						else
-							data = (byte[])f_iptc.getData();
+						byte[] data = fieldBytes(f_iptc, rin);
 						copyIPTCDataSet(iptcs, data);
 					}
 					// Now copy the Photoshop IPTC data
@@ -887,11 +910,7 @@ public class TIFFMeta {
 			workingPage.addField(new UndefinedField(TiffTag.PHOTOSHOP.getValue(), bout.toByteArray()));
 		} else { // We don't have photoshop, copy the old IPTC data in the IPTC tag is any
 			if(f_iptc != null && update) {
-				byte[] data = null;
-				if(f_iptc.getType() == FieldType.LONG)
-					data = ArrayUtils.toByteArray(f_iptc.getDataAsLong(), rin.getEndian() == IOUtils.BIG_ENDIAN);
-				else
-					data = (byte[])f_iptc.getData();
+				byte[] data = fieldBytes(f_iptc, rin);
 				copyIPTCDataSet(iptcs, data);
 			}
 		}
@@ -933,7 +952,7 @@ public class TIFFMeta {
 		if(update) {
 			TiffField<?> f_irb = workingPage.getField(TiffTag.PHOTOSHOP);
 			if(f_irb != null) {
-				IRB irb = new IRB((byte[])f_irb.getData());
+				IRB irb = new IRB(fieldBytes(f_irb, rin));
 				// Shallow copy the map.
 	    		Map<Short, _8BIM> bimMap = new HashMap<Short, _8BIM>(irb.get8BIM());
 				for(_8BIM bim : bims) // Replace the original data
@@ -1511,15 +1530,15 @@ public class TIFFMeta {
 		IFD currIFD = ifds.get(pageNumber);
 		TiffField<?> field = currIFD.getField(TiffTag.ICC_PROFILE); 
 		if(field != null) { // We have found ICC_Profile
-			metadataMap.put(MetadataType.ICC_PROFILE, new ICCProfile((byte[])field.getData()));
+			metadataMap.put(MetadataType.ICC_PROFILE, new ICCProfile(fieldBytes(field, rin)));
 		}
 		field = currIFD.getField(TiffTag.XMP);
 		if(field != null) { // We have found XMP
-			metadataMap.put(MetadataType.XMP, new TiffXMP((byte[])field.getData()));
+			metadataMap.put(MetadataType.XMP, new TiffXMP(fieldBytes(field, rin)));
 		}
 		field = currIFD.getField(TiffTag.PHOTOSHOP);
 		if(field != null) { // We have found Photoshop IRB
-			IRB irb = new IRB((byte[])field.getData());
+			IRB irb = new IRB(fieldBytes(field, rin));
 			metadataMap.put(MetadataType.PHOTOSHOP_IRB, irb);
 			_8BIM photoshop_8bim = irb.get8BIM(ImageResourceID.IPTC_NAA.getValue());
 			if(photoshop_8bim != null) { // If we have IPTC data inside Photoshop, keep it
@@ -1530,12 +1549,7 @@ public class TIFFMeta {
 		field = currIFD.getField(TiffTag.IPTC);
 		if(field != null) { // We have found IPTC data
 			IPTC iptc = (IPTC)(metadataMap.get(MetadataType.IPTC));
-			byte[] iptcData = null;
-			FieldType type = field.getType();
-			if(type == FieldType.LONG)
-				iptcData = ArrayUtils.toByteArray(field.getDataAsLong(), rin.getEndian() == IOUtils.BIG_ENDIAN);
-			else
-				iptcData = (byte[])field.getData();
+			byte[] iptcData = fieldBytes(field, rin);
 			if(iptc != null) // If we have IPTC data from IRB, consolidate it with the current data
 				iptcData = ArrayUtils.concat(iptcData, iptc.getData());
 			metadataMap.put(MetadataType.IPTC, new IPTC(iptcData));
@@ -1548,7 +1562,7 @@ public class TIFFMeta {
 		if(field != null) {
 			boolean bigEndian = (rin.getEndian() == IOUtils.BIG_ENDIAN);
 			ReadStrategy readStrategy = bigEndian?ReadStrategyMM.getInstance():ReadStrategyII.getInstance();
-			metadataMap.put(MetadataType.PHOTOSHOP_DDB, new DDB((byte[])field.getData(), readStrategy));
+			metadataMap.put(MetadataType.PHOTOSHOP_DDB, new DDB(fieldBytes(field, rin), readStrategy));
 		}
 		field = currIFD.getField(TiffTag.IMAGE_DESCRIPTION);
 		if(field != null) { // We have Comment
@@ -1616,10 +1630,10 @@ public class TIFFMeta {
 			switch(metaType) {
 				case XMP:
 					TiffField<?> xmpField = workingPage.removeField(TiffTag.XMP);
-					if(xmpField != null) metadataMap.put(MetadataType.XMP, new TiffXMP((byte[])xmpField.getData()));
+					if(xmpField != null) metadataMap.put(MetadataType.XMP, new TiffXMP(fieldBytes(xmpField, rin)));
 					metadata = workingPage.removeField(TiffTag.PHOTOSHOP);
 					if(metadata != null) {
-						byte[] data = (byte[])metadata.getData();
+						byte[] data = fieldBytes(metadata, rin);
 						// We only remove XMP and keep the other IRB data untouched.
 						List<_8BIM> bims = removeMetadataFromIRB(workingPage, data, ImageResourceID.XMP_METADATA);
 						if(bims.size() > 0 && xmpField == null) metadataMap.put(MetadataType.XMP, new TiffXMP(bims.get(0).getData()));
@@ -1627,10 +1641,10 @@ public class TIFFMeta {
 					break;
 				case IPTC:
 					TiffField<?> iptcField = workingPage.removeField(TiffTag.IPTC);
-					if(iptcField != null) metadataMap.put(MetadataType.IPTC, new IPTC((byte[])iptcField.getData()));
+					if(iptcField != null) metadataMap.put(MetadataType.IPTC, new IPTC(fieldBytes(iptcField, rin)));
 					metadata = workingPage.removeField(TiffTag.PHOTOSHOP);
 					if(metadata != null) {
-						byte[] data = (byte[])metadata.getData();
+						byte[] data = fieldBytes(metadata, rin);
 						// We only remove IPTC_NAA and keep the other IRB data untouched.
 						List<_8BIM> bims = removeMetadataFromIRB(workingPage, data, ImageResourceID.IPTC_NAA);
 						if(bims.size() > 0) {
@@ -1647,10 +1661,10 @@ public class TIFFMeta {
 					break;
 				case ICC_PROFILE:
 					TiffField<?>  iccField = workingPage.removeField(TiffTag.ICC_PROFILE);
-					if(iccField != null) metadataMap.put(MetadataType.ICC_PROFILE, new ICCProfile((byte[])iccField.getData()));
+					if(iccField != null) metadataMap.put(MetadataType.ICC_PROFILE, new ICCProfile(fieldBytes(iccField, rin)));
 					metadata = workingPage.removeField(TiffTag.PHOTOSHOP);
 					if(metadata != null) {
-						byte[] data = (byte[])metadata.getData();
+						byte[] data = fieldBytes(metadata, rin);
 						// We only remove ICC_PROFILE and keep the other IRB data untouched.
 						List<_8BIM> bims = removeMetadataFromIRB(workingPage, data, ImageResourceID.ICC_PROFILE);
 						if(bims.size() > 0 && iccField == null) metadataMap.put(MetadataType.ICC_PROFILE, new ICCProfile(bims.get(0).getData()));
@@ -1658,7 +1672,7 @@ public class TIFFMeta {
 					break;
 				case PHOTOSHOP_IRB:
 					TiffField<?> irbField = workingPage.removeField(TiffTag.PHOTOSHOP);
-					if(irbField != null) metadataMap.put(MetadataType.PHOTOSHOP_IRB, new IRB((byte[])irbField.getData()));
+					if(irbField != null) metadataMap.put(MetadataType.PHOTOSHOP_IRB, new IRB(fieldBytes(irbField, rin)));
 					break;
 				case EXIF:
 					TiffField<?> exifField = workingPage.removeField(TiffTag.EXIF_SUB_IFD);
@@ -1666,7 +1680,7 @@ public class TIFFMeta {
 					workingPage.removeField(TiffTag.GPS_SUB_IFD);
 					metadata = workingPage.removeField(TiffTag.PHOTOSHOP);
 					if(metadata != null) {
-						byte[] data = (byte[])metadata.getData();
+						byte[] data = fieldBytes(metadata, rin);
 						// We only remove EXIF and keep the other IRB data untouched.
 						List<_8BIM> bims = removeMetadataFromIRB(workingPage, data, ImageResourceID.EXIF_DATA1, ImageResourceID.EXIF_DATA3);
 						if(exifField == null && bims.size() > 0) {
